@@ -1,9 +1,9 @@
 __pycache__/
 .venv/
 .venv_new/
+venv/
 .pytest_cache/
 .DS_Store
 CONTEXT.md
 .env
-.env.example
-PAWPAL_AI_FEATURE_SPEC.mc
+PAWPAL_AI_FEATURE_SPEC.md

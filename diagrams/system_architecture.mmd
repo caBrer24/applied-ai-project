@@ -1,0 +1,60 @@
+%% PawPal+ AI Suggestion — System Architecture
+%% Shows the RAG (retrieve -> augment -> generate) pipeline, the agentic
+%% self-check/retry loop, the human-in-the-loop confirmation step, and
+%% where automated tests validate the pipeline offline (mocked).
+flowchart TD
+
+    OWNER(["Owner clicks 'Get AI Suggestion'"])
+
+    subgraph RETRIEVER["🔍 Retriever"]
+        FS["Scheduler.get_free_slots(pet, date)<br/>today's open time windows"]
+        WC["WeatherClient<br/>Open-Meteo geocode + forecast"]
+    end
+
+    CTX[["Context bundle:<br/>free slots + today's tasks + weather"]]
+
+    subgraph AGENT["🤖 Agent (Generator)"]
+        ADV["AIAdvisor.suggest()<br/>Gemini, JSON mode, fixed schema"]
+    end
+
+    subgraph EVALUATOR["✅ Evaluator (Self-Check)"]
+        FIT{"Fits inside a<br/>free window?"}
+        CONF{"Conflicts with an<br/>existing task?"}
+    end
+
+    RETRY["Re-prompt Gemini with the<br/>failure reason (max 3 attempts)"]
+
+    CARD["Suggestion card:<br/>activity, time, duration, weather, reason"]
+    NONE["'No ideal slot found today'"]
+
+    subgraph HUMAN["🧑 Human-in-the-loop"]
+        REVIEW["Owner reviews the card"]
+        ADDBTN["Owner clicks 'Add to schedule'"]
+    end
+
+    SCHED[("Scheduler.add_task()<br/>same path as a manually-typed task")]
+
+    subgraph TESTER["🧪 Automated Tests (pytest, mocked)"]
+        MOCK["Mocked Gemini + Open-Meteo responses<br/>verify get_free_slots edge cases,<br/>fit/conflict checks, and the retry loop<br/>terminates — no live API calls"]
+    end
+
+    OWNER --> FS
+    OWNER --> WC
+    FS --> CTX
+    WC --> CTX
+    CTX --> ADV
+    ADV --> FIT
+    FIT -- "no" --> RETRY
+    FIT -- "yes" --> CONF
+    CONF -- "conflict" --> RETRY
+    CONF -- "clear" --> CARD
+    RETRY --> ADV
+    RETRY -- "retries exhausted" --> NONE
+    CARD --> REVIEW
+    REVIEW --> ADDBTN
+    ADDBTN --> SCHED
+
+    MOCK -.validates.-> FS
+    MOCK -.validates.-> ADV
+    MOCK -.validates.-> FIT
+    MOCK -.validates.-> CONF
