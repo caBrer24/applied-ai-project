@@ -1,10 +1,16 @@
 import streamlit as st
 from datetime import datetime, time
 
+from dotenv import load_dotenv
+
 from pawpal_system import (
     Owner, Pet, Task, Scheduler,
     ActivityType, TaskKind, TaskPriority, TaskStatus, TaskFrequency,
 )
+from weather_client import WeatherClient
+from ai_advisor import AIAdvisor
+
+load_dotenv()
 
 st.set_page_config(page_title="PawPal+", page_icon="🐾", layout="centered")
 st.title("🐾 PawPal+")
@@ -191,3 +197,129 @@ if show_schedule:
                             st.rerun()
                     else:
                         st.caption("Completed")
+
+st.divider()
+
+# ---------------------------------------------------------------------------
+# AI Suggestion
+# ---------------------------------------------------------------------------
+st.subheader("🤖 AI Suggestion")
+
+if "weather_client" not in st.session_state:
+    st.session_state.weather_client = WeatherClient()
+if "ai_advisor" not in st.session_state:
+    st.session_state.ai_advisor = AIAdvisor()
+if "ai_suggestion" not in st.session_state:
+    st.session_state.ai_suggestion = None
+if "ai_suggestion_weather" not in st.session_state:
+    st.session_state.ai_suggestion_weather = None
+if "ai_error" not in st.session_state:
+    st.session_state.ai_error = None
+if "city_candidates" not in st.session_state:
+    st.session_state.city_candidates = st.session_state.weather_client.search_cities("Houston, Texas")
+if "selected_city" not in st.session_state:
+    st.session_state.selected_city = st.session_state.city_candidates[0] if st.session_state.city_candidates else None
+
+weather_client: WeatherClient = st.session_state.weather_client
+
+# --- City search ---
+st.markdown("**📍 Weather location**")
+col1, col2 = st.columns([3, 1])
+with col1:
+    city_query = st.text_input("Search for your city", value="Houston, Texas", label_visibility="collapsed", placeholder="Search for your city")
+with col2:
+    search_city = st.button("Search", use_container_width=True)
+
+if search_city:
+    st.session_state.city_candidates = weather_client.search_cities(city_query)
+    st.session_state.selected_city = st.session_state.city_candidates[0] if st.session_state.city_candidates else None
+    if not st.session_state.city_candidates:
+        st.warning(f"No cities found matching '{city_query}'.")
+
+if st.session_state.city_candidates:
+    labels = [WeatherClient.format_city_label(c) for c in st.session_state.city_candidates]
+    chosen_label = st.selectbox("Matching cities", labels, label_visibility="collapsed")
+    st.session_state.selected_city = st.session_state.city_candidates[labels.index(chosen_label)]
+
+# --- Weather display (actual numbers, not just baked into the AI's prose) ---
+current_weather = None
+if st.session_state.selected_city:
+    city = st.session_state.selected_city
+    current_weather = weather_client.get_forecast_by_coords(
+        city["latitude"], city["longitude"], datetime.now().date()
+    )
+    if current_weather:
+        wcol1, wcol2, wcol3 = st.columns(3)
+        wcol1.metric("Condition", current_weather["condition"].title())
+        wcol2.metric("High", f"{current_weather['temp_max']:.0f}°F")
+        wcol3.metric("Low", f"{current_weather['temp_min']:.0f}°F")
+    else:
+        st.caption("Weather unavailable for this location right now.")
+
+st.divider()
+
+col1, col2 = st.columns([3, 1])
+with col1:
+    suggestion_pet_name = st.selectbox("Get a suggestion for", list(pet_options.keys()), key="suggestion_pet")
+with col2:
+    get_suggestion = st.button("Get AI Suggestion", use_container_width=True)
+
+if get_suggestion:
+    advisor: AIAdvisor = st.session_state.ai_advisor
+    if not advisor.is_configured:
+        st.session_state.ai_suggestion = None
+        st.session_state.ai_error = "unavailable"
+    else:
+        with st.spinner("Checking schedule and weather..."):
+            suggestion_pet = scheduler.pets[pet_options[suggestion_pet_name]]
+            today = datetime.now().date()
+            suggestion = advisor.suggest_with_self_check(scheduler, suggestion_pet, today, weather=current_weather)
+            st.session_state.ai_suggestion = suggestion
+            st.session_state.ai_suggestion_weather = current_weather
+            st.session_state.ai_error = None if suggestion else "no_slot"
+
+if st.session_state.ai_error == "unavailable":
+    st.error("Couldn't reach the AI advisor right now.")
+elif st.session_state.ai_error == "no_slot":
+    st.info("No ideal slot found today.")
+
+if st.session_state.ai_suggestion:
+    s = st.session_state.ai_suggestion
+    suggestion_weather = st.session_state.ai_suggestion_weather
+    suggestion_pet = scheduler.pets[s.pet_id]
+    with st.container(border=True):
+        st.markdown(
+            f"**🐾 Suggestion for {suggestion_pet.name}: "
+            f"{s.activity.replace('_', ' ').title()} at {s.start_time}**"
+        )
+        if suggestion_weather:
+            st.caption(
+                f"🌤️ {suggestion_weather['condition'].title()}, "
+                f"{suggestion_weather['temp_min']:.0f}°–{suggestion_weather['temp_max']:.0f}°F"
+            )
+        st.caption(s.reason)
+        st.markdown(f"`{s.duration_minutes} min`")
+        if st.button("Add to schedule", key="add_suggestion"):
+            hour, minute = (int(p) for p in s.start_time.split(":"))
+            task_id = st.session_state._ids["task"]
+            new_task = Task(
+                id=task_id,
+                pet_id=s.pet_id,
+                task_kind=TaskKind.PERSONAL,
+                activity=ActivityType(s.activity),
+                priority=TaskPriority.MEDIUM,
+                duration_minutes=s.duration_minutes,
+                status=TaskStatus.PENDING,
+                scheduled_at=datetime.combine(datetime.now().date(), time(hour, minute)),
+                description=s.reason,
+                frequency=TaskFrequency.ONCE,
+                owner_id=owner.id,
+            )
+            conflict_warning = scheduler.add_task(new_task)
+            st.session_state._ids["task"] += 1
+            st.session_state.ai_suggestion = None
+            if conflict_warning:
+                st.warning(conflict_warning)
+            else:
+                st.success("Added to schedule!")
+            st.rerun()

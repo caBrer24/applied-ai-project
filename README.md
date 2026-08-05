@@ -32,6 +32,21 @@ source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
+To use the AI Suggestion feature, copy `.env.example` to `.env` and fill in your own Gemini API key:
+
+```bash
+cp .env.example .env
+```
+
+```
+API_KEY=your-gemini-api-key-here
+GEMINI_MODEL=gemini-flash-latest
+```
+
+`.env` is loaded automatically via `python-dotenv` when `app.py` starts. Without a key set, the AI
+Suggestion section stays visible but shows "Couldn't reach the AI advisor right now" instead of
+crashing the app.
+
 ### Suggested workflow
 
 1. Read the scenario carefully and identify requirements and edge cases.
@@ -163,3 +178,58 @@ Multi-owner support. A pet can have multiple owners. Tasks carry an optional `ow
 5. Click Mark done on any task. If the task is DAILY or WEEKLY, a toast notification confirms that the next occurrence has been scheduled automatically.
 
 For a terminal-only demo, run `python main.py`. It demonstrates adding tasks out of order, sorting, filtering, recurring task creation, and conflict detection with printed output.
+
+## 🤖 AI Suggestion (RAG + Agentic Workflow)
+
+PawPal+ can proactively suggest an activity to fill open time in a pet's day, grounded in that
+pet's actual schedule and the local weather — e.g. *"You're free from 3–5pm and it's clear
+outside — Buddy hasn't had a walk today, want to schedule one?"*
+
+**Retrieval step.** `Scheduler.get_free_slots(pet_id, date)` computes the gaps between a pet's
+existing tasks and a configurable active-hours window (7am–9pm by default), clipping tasks that
+start before or end after the window and excluding zero-length back-to-back gaps.
+`WeatherClient.search_cities(query)` wraps Open-Meteo's geocoding endpoint so the owner can search
+for their city and pick the right match from a dropdown (e.g. "Houston" resolves to candidates
+like "Houston, Texas, United States"), rather than typing exact lat/lon. Once a city is chosen,
+`WeatherClient.get_forecast_by_coords(lat, lon, date)` pulls a same-day forecast (condition, high,
+low) from Open-Meteo (no API key required), caching each coordinate/date pair in memory so
+repeated requests don't re-hit the API. The actual numbers are shown directly in the UI — as a
+"Weather location" section with condition/high/low metrics, and again on the suggestion card
+itself — not just folded into the AI's prose. Both the free slots and the weather are retrieved
+and handed to Gemini as grounding context — the model never invents the schedule or weather, it
+reasons over what was actually retrieved.
+
+**Generation step.** `AIAdvisor` sends that context to Gemini (`gemini-flash-latest`, a lightweight
+flash-tier model — the model name is set via the `GEMINI_MODEL` env var so it can be updated
+without a code change) in JSON mode,
+constrained to a schema (`pet_id`, `activity`, `start_time`, `duration_minutes`, `reason`) so the
+UI can render a card directly instead of parsing prose.
+
+**Agentic self-check.** Before showing a suggestion, `AIAdvisor.suggest_with_self_check()` runs it
+through the same `Scheduler.get_conflicts()` logic used for manually-added tasks, as if the
+suggestion were about to be added. If it conflicts with an existing task, the advisor re-prompts
+Gemini with the conflict explained, up to 3 attempts total. If no conflict-free slot is found, the
+UI shows "No ideal slot found today" rather than looping forever or showing a broken suggestion.
+
+**Human in the loop.** The AI never writes to the schedule directly. A suggestion only becomes a
+real task when the owner clicks "Add to schedule," which calls the same `Scheduler.add_task()`
+used everywhere else in the app.
+
+**Design decisions:**
+- *Open-Meteo over a keyed weather API* — no signup/API key needed, generous free tier, and a
+  good fit for a student project with no billing setup.
+- *Human confirmation before adding a suggestion* — keeps a person in the loop for anything that
+  changes the schedule, rather than letting the AI silently commit to it.
+- *In-memory weather cache, keyed by (city, date)* — mirrors how the rest of the app's state
+  lives in `st.session_state` for the lifetime of the Streamlit session; no extra persistence
+  layer was needed.
+
+All Gemini and Open-Meteo calls are mocked in the test suite (`tests/test_ai_advisor.py`,
+`tests/test_weather_client.py`, `tests/test_free_slots.py`) — no live network calls happen during
+`pytest`.
+
+| Test Input | Evaluation Criteria | Result |
+|---|---|---|
+| Free afternoon, no walk logged, clear weather | Suggests a walk in the free window | Pass |
+| Fully booked day | Returns "no slot found" instead of a bad suggestion | Pass |
+| Weather API unreachable | Falls back to schedule-only suggestion, doesn't crash | Pass |

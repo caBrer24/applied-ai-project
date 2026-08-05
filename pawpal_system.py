@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date as date_cls, datetime, time as time_cls, timedelta
 from enum import Enum
 from typing import Optional
 
@@ -187,6 +187,41 @@ class Scheduler:
                 if t1.scheduled_at < t2_end and t2.scheduled_at < t1_end:
                     conflicts.append((t1, t2))
         return conflicts
+
+    def get_free_slots(
+        self,
+        pet_id: int,
+        date: date_cls,
+        day_start: str = "07:00",
+        day_end: str = "21:00",
+    ) -> list[tuple[datetime, datetime]]:
+        """Return the free time windows for a pet on a given date within an active-hours window."""
+        start_h, start_m = (int(p) for p in day_start.split(":"))
+        end_h, end_m = (int(p) for p in day_end.split(":"))
+        window_start = datetime.combine(date, time_cls(start_h, start_m))
+        window_end = datetime.combine(date, time_cls(end_h, end_m))
+
+        day_tasks = self.sort_by_time([
+            t for t in self.get_tasks_for_pet(pet_id) if t.scheduled_at.date() == date
+        ])
+
+        slots = []
+        cursor = window_start
+        for task in day_tasks:
+            task_start = max(task.scheduled_at, window_start)
+            task_end = min(task.scheduled_at + timedelta(minutes=task.duration_minutes), window_end)
+            if task_start > cursor:
+                slots.append((cursor, task_start))
+            cursor = max(cursor, task_end)
+        if cursor < window_end:
+            slots.append((cursor, window_end))
+        return slots
+
+    def would_conflict(self, candidate: Task) -> bool:
+        """Check whether a not-yet-added candidate task would conflict with its pet's existing tasks."""
+        existing = self.get_tasks_for_pet(candidate.pet_id)
+        conflicts = self.get_conflicts(existing + [candidate])
+        return any(candidate.id in (t1.id, t2.id) for t1, t2 in conflicts)
 
     def mark_task_complete(self, task_id: int) -> Task | None:
         """Mark a task done and auto-schedule the next occurrence if it recurs."""
